@@ -154,6 +154,16 @@ public abstract class QueueMonitor {
     /** {@code nanoTime} of the most recent Redis poll, for push-wake coalescing. */
     private volatile long lastPollNanos;
 
+    /** Due messages pushed in this process ({@link #notifyMessageReady} calls). */
+    private final AtomicLong pushes = new AtomicLong();
+
+    /**
+     * {@link #pushes} as of the start of the most recent Redis poll. When {@code pushes} has moved
+     * past it, a message pushed here may be due in Redis and not yet fetched: a poll that read
+     * Redis just before the push could not see it.
+     */
+    private volatile long pushesSeen;
+
     private volatile long currentBackoffMs = MIN_BACKOFF_MS;
 
     /** The pending backoff-scheduled poll, so a new {@link #pop} can preempt it. */
@@ -303,9 +313,13 @@ public abstract class QueueMonitor {
             // fetch
             // didn't drain the queue), and preempt a long idle backoff that would land after our
             // deadline so a short-wait pop isn't stuck behind it.
+            // Also preempt the backoff when a message pushed in this process may be waiting in
+            // Redis unfetched: it was pushed while no consumer waited (so the push woke nothing),
+            // and the backoff, which grows up to the wait time, would otherwise hold it.
             if (messages.size() < count) {
                 ensurePollerRunning();
-                if (peekedMessages.isEmpty() && nextPollDueNanos - deadlineNanos > 0) {
+                if (peekedMessages.isEmpty()
+                        && (nextPollDueNanos - deadlineNanos > 0 || unfetchedPush())) {
                     wakePoller();
                 }
             }
@@ -595,7 +609,16 @@ public abstract class QueueMonitor {
             // where the poller stops while a consumer is still blocked needing more messages.
             if (liveDemand.get() > 0) {
                 reschedule = true;
-                if (drained) {
+                if (drained && unfetchedPush()) {
+                    // A message was pushed here after this poll read Redis, so the poll could not
+                    // see it, and its push-wake found this poll in flight. Fetch again one batch
+                    // window after this poll began, not after the backoff.
+                    delay =
+                            Math.max(
+                                    0,
+                                    BATCH_WINDOW_MS
+                                            - (System.nanoTime() - lastPollNanos) / 1_000_000L);
+                } else if (drained) {
                     // Nothing more is due right now: back off exponentially up to the cap so an
                     // idle/sparse queue costs few evalsha calls. A freshly pushed message wakes the
                     // poller immediately (coalesced push-wake), so delivery latency does not hinge
@@ -702,24 +725,34 @@ public abstract class QueueMonitor {
      * path that drives queue wait time toward zero: when {@code push} and the consumer share a JVM,
      * delivery latency becomes a poll round-trip rather than up to {@code waitTime}.
      *
-     * <p>No-op when nothing is waiting to consume (no consumer is blocked, so there is no urgency —
-     * the next {@code pop} starts polling) or on the non-cached path. The poller's backoff remains
-     * the correctness fallback: a missed notification simply delays delivery to the next scheduled
-     * poll, it never drops a message.
+     * <p>When nothing is waiting to consume (no consumer is blocked, so there is no urgency) or on
+     * the non-cached path, the push is only counted: the next {@code pop} sees it and fetches it
+     * rather than waiting out a backoff. The poller's backoff remains the correctness fallback: a
+     * missed notification simply delays delivery to the next scheduled poll, it never drops a
+     * message.
      */
     public void notifyMessageReady() {
+        pushes.incrementAndGet();
         if (!cached || liveDemand.get() <= 0) {
             return;
         }
         ensurePollerRunning();
-        // Coalesce: wake at most once per batch window. If we polled within the last
-        // BATCH_WINDOW_MS, a burst of pushes is gathered by the next (already-imminent) poll rather
-        // than each forcing its own. Sparse queues (pushes further apart than the window) wake per
-        // message → ~poll-round-trip latency; hot queues coalesce → one batched poll per window,
-        // latency ≈ window. This is what keeps a hot shared queue from polling per push.
-        if (System.nanoTime() - lastPollNanos > BATCH_WINDOW_MS * 1_000_000L) {
+        // Coalesce onto a poll that is about to run anyway: one the backoff timer fires within
+        // the batch window, so a burst of pushes is gathered by it rather than each forcing its
+        // own. A poll in flight needs no wake either: if it read Redis before this push, it polls
+        // again a batch window after it began (see pollCycle). Any other backed-off poller is
+        // woken now, however recently it polled: its backoff can be as long as the consumer's
+        // wait. Sparse queues wake per message → ~poll-round-trip latency; hot queues coalesce →
+        // one push-driven poll per window, latency ≈ window.
+        long untilDue = nextPollDueNanos - System.nanoTime();
+        if (untilDue <= 0 || untilDue > BATCH_WINDOW_MS * 1_000_000L) {
             wakePoller();
         }
+    }
+
+    /** Whether a message pushed in this process may be due in Redis and not yet fetched. */
+    private boolean unfetchedPush() {
+        return pushes.get() != pushesSeen;
     }
 
     /**
@@ -731,6 +764,8 @@ public abstract class QueueMonitor {
             return 0;
         }
         lastPollNanos = System.nanoTime();
+        // before Redis is read: a push counted after this may not be in what the read returns
+        pushesSeen = pushes.get();
         double now = Long.valueOf(clock.millis() + 1).doubleValue();
         double maxTime = now + queueUnackTime;
         long messageExpiry = (long) now + queueUnackTime;
